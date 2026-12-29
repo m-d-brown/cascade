@@ -6,7 +6,7 @@ This file is for any coding agent working in this repo (Claude, Gemini, or other
 
 cascade has two interfaces sharing one Go module: a Go engine for pipeline-oriented work (`work`, `history`, `world`, `cli`, `units`, `ui`, at the top level), and a YAML front end built on it (the `interpreter` package and `cmd/cascade`). In the engine, a workflow is a Go function coordinating tasks through `work.Do` and `work.Go`, with execution order and concurrency determined by standard Go control flow. The front end allows declaring that same style of pipeline in YAML for fixed command pipelines (see `docs/pipeline-spec.md` and `docs/design.md#declarative-pipelines-as-an-interpreter-layer`).
 
-Start with `README.md`; `docs/guide.md` is the reference for the engine side, `docs/pipeline-spec.md` documents the YAML format, and `docs/design.md` details the architectural trade-offs and design invariants.
+Start with `README.md`; `docs/guide.md` is the reference for the engine side, `docs/pipeline-spec.md` documents the YAML format, `docs/design.md` details the architectural trade-offs and design invariants, and `docs/adr/` records accepted Architecture Decision Records (ADRs) for specific behavioral and UX constraints.
 
 Where a change usually belongs:
 
@@ -20,6 +20,14 @@ Where a change usually belongs:
 | external commands or secrets from a call                                   | `units/exec.go`, `units/secret.go`                                      |
 | the YAML front end (schema, freshness, `cascade check`/`status`)           | `interpreter/` (start with `interpreter/doc.go`), `cmd/cascade/main.go` |
 | a worked example of the engine                                             | `examples/engine/complete/main.go`                                      |
+
+## Architecture Decision Records (ADRs)
+
+Accepted ADRs live under `docs/adr/` and are indexed in `docs/adr/README.md`.
+
+- **Read before changing covered areas:** Before modifying behavior in an area governed by an ADR, read `docs/adr/README.md` and the relevant ADR(s).
+- **Treat accepted ADRs as binding constraints:** Do not silently contradict, weaken, or revert an accepted ADR during a refactor or feature change.
+- **Record intentional changes:** When a task deliberately replaces an accepted decision or establishes a new durable architectural or UX invariant, add a new numbered ADR under `docs/adr/`, update `docs/adr/README.md`, and mark any superseded ADR with a link to the replacement.
 
 ## Before committing
 

@@ -10,7 +10,7 @@ import (
 	"github.com/m-d-brown/cascade/world"
 )
 
-func TestViewRendersRowsAndPressToAbortHint(t *testing.T) {
+func TestViewRendersRowsWithCursorAndAbortHint(t *testing.T) {
 	m := newModel(func() {})
 	m.width, m.height = 80, 24
 	m.apply(history.Event{Kind: history.RunStarted, Time: time.Now()})
@@ -21,8 +21,11 @@ func TestViewRendersRowsAndPressToAbortHint(t *testing.T) {
 	if !strings.Contains(out, "release") || !strings.Contains(out, "build") {
 		t.Fatalf("View missing expected rows:\n%s", out)
 	}
-	if !strings.Contains(out, "press q to abort") {
-		t.Fatalf("View missing the abort hint:\n%s", out)
+	if !strings.Contains(out, "▸") {
+		t.Fatalf("View missing default cursor:\n%s", out)
+	}
+	if !strings.Contains(out, "ctrl+c abort") {
+		t.Fatalf("View missing the ctrl+c abort hint:\n%s", out)
 	}
 }
 
@@ -61,14 +64,19 @@ func TestViewRendersAnApprovalPrompt(t *testing.T) {
 	}
 }
 
-func TestUpdateQKeyCancelsTheRun(t *testing.T) {
+func TestUpdateCtrlCCancelsTheRunAndQDoesNot(t *testing.T) {
 	canceled := false
 	m := newModel(func() { canceled = true })
 	m.apply(history.Event{Kind: history.TaskStarted, Path: "a", Status: history.Running})
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
 	nm := next.(*model)
+	if canceled || nm.aborting {
+		t.Fatalf("q unexpectedly canceled the run: canceled=%v aborting=%v", canceled, nm.aborting)
+	}
+	next, _ = nm.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	nm = next.(*model)
 	if !canceled || !nm.aborting {
-		t.Fatalf("q did not cancel: canceled=%v aborting=%v", canceled, nm.aborting)
+		t.Fatalf("ctrl+c did not cancel: canceled=%v aborting=%v", canceled, nm.aborting)
 	}
 }
 

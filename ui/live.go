@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/m-d-brown/cascade/history"
@@ -44,8 +46,8 @@ type Live struct {
 	approvedAll bool
 }
 
-// NewLive returns a live display writing to out. Interrupting it (q, esc or
-// ctrl-c) calls cancel, which should cancel the run's context.
+// NewLive returns a live display writing to out. Interrupting an active run
+// (ctrl-c) calls cancel, which cancels the run's context.
 //
 // exitWhenDone controls what happens once the run itself is finished: false
 // (the default a caller gets by way of [cli.App.ExitWhenDone] being unset)
@@ -184,12 +186,8 @@ type model struct {
 	// through what it did, instead of tearing it down. Set only when there
 	// is a terminal on the other end to drive it.
 	keepUp bool
-	// browsing is the hand-driven mode: the full tree with a cursor, folding
-	// nothing, entered by moving the cursor or by the run finishing with
-	// keepUp set.
-	browsing bool
-	// cursor is the path of the selected row while browsing, "" until the
-	// user first moves it.
+	// cursor is the path of the selected row in the tree, initialized on the
+	// first started task.
 	cursor string
 	// logView is the open log pane, or nil when the tree is on screen.
 	logView *logPane
@@ -200,19 +198,21 @@ type model struct {
 	name string
 }
 
-// logPane reads one call's lines out of the run's single text log.
+// logPane reads one call's lines out of the run's single text log and pages
+// them through a bubbles viewport.
 type logPane struct {
-	path   string // the call whose lines this shows
-	name   string
-	file   string // the run's flow.log
-	lines  []string
-	offset int
-	err    error
+	path  string // the call whose lines this shows
+	name  string
+	file  string // the run's flow.log
+	lines []string
+	vp    viewport.Model
+	err   error
 }
 
 func (p *logPane) reload() {
 	if p.file == "" {
 		p.lines, p.err = nil, nil
+		p.vp.SetContent("")
 		return
 	}
 	data, err := os.ReadFile(p.file)
@@ -228,6 +228,7 @@ func (p *logPane) reload() {
 		}
 	}
 	p.lines = lines
+	p.vp.SetContent(strings.Join(lines, "\n"))
 }
 
 // combinedLinePath is the call path a flow.log line is tagged with: its
@@ -275,6 +276,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		if m.logView != nil {
+			m.logView.vp.Width = m.width
+			m.logView.vp.Height = m.logBody()
+			if m.logView.vp.PastBottom() {
+				m.logView.vp.GotoBottom()
+			}
+		}
 		return m, nil
 
 	case approvalReqMsg:
@@ -282,10 +290,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.respChan <- world.ApproveAll
 			return m, nil
 		}
-		// An approval needs the screen: leave any log pane or hand-driven
-		// browse so the modal is what the keys talk to.
+		// An approval needs the screen: leave any open log pane so the modal
+		// receives the operator's keystrokes.
 		m.logView = nil
-		m.browsing = false
 		m.approvals = append(m.approvals, pendingApproval(msg))
 		return m, nil
 
@@ -330,14 +337,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		return m, m.key(msg.String())
+		return m, m.key(msg)
 
 	case tickMsg:
 		if m.logView != nil && !m.finished {
-			atEnd := m.logView.offset >= m.maxLogOffset()
+			atEnd := m.logView.vp.AtBottom()
 			m.logView.reload()
+			if m.height <= 0 {
+				m.logView.vp.Height = max(len(m.logView.lines), 1)
+			}
 			if atEnd {
-				m.logView.offset = m.maxLogOffset() // keep following a running log
+				m.logView.vp.GotoBottom() // keep following a running log
 			}
 		}
 		if m.finished {
@@ -373,12 +383,16 @@ func (m *model) apply(e history.Event) tea.Cmd {
 		m.name = e.Name
 		m.rows = m.rows[:0]
 		m.index = map[string]int{}
+		m.cursor = ""
 	case history.TaskStarted:
 		m.index[e.Path] = len(m.rows)
 		m.rows = append(m.rows, row{
 			path: e.Path, name: lastSegment(e.Path), parent: e.Parent, after: e.After,
 			status: e.Status, started: e.Time, message: startMessage(e.Status),
 		})
+		if m.cursor == "" {
+			m.cursor = e.Path
+		}
 	case history.TaskLog, history.TaskStatus:
 		// A resumed row barely exists long enough to say anything, but a
 		// running one narrates as it goes.
@@ -395,10 +409,8 @@ func (m *model) apply(e history.Event) tea.Cmd {
 	case history.RunFinished:
 		m.finished = true
 		if m.keepUp && len(m.rows) > 0 {
-			// Hold the tree on screen and hand it to the cursor, rather than
-			// quitting the moment the run is done. A run with nothing to show
-			// just ends.
-			m.browsing = true
+			// Hold the tree on screen for post-run inspection rather than
+			// quitting immediately. A run with nothing to show exits at once.
 			if m.cursor == "" {
 				if paths := m.navPaths(); len(paths) > 0 {
 					m.cursor = paths[0]
@@ -421,11 +433,11 @@ func (m *model) row(path string) *row {
 
 // key handles a keystroke once approvals are out of the way: scrolling a log
 // pane, or moving the cursor through the tree and opening logs.
-func (m *model) key(s string) tea.Cmd {
+func (m *model) key(msg tea.KeyMsg) tea.Cmd {
 	if m.logView != nil {
-		return m.keyLog(s)
+		return m.keyLog(msg)
 	}
-	switch s {
+	switch msg.String() {
 	case "up", "k":
 		m.moveCursor(-1)
 	case "down", "j":
@@ -437,40 +449,36 @@ func (m *model) key(s string) tea.Cmd {
 		if m.cursor != "" {
 			m.openLog(m.cursor)
 		}
-	case "esc":
-		if m.browsing && !m.finished {
-			m.browsing = false // back to just watching the run
-			return nil
+	case "q", "esc":
+		if m.finished {
+			return tea.Quit
 		}
-		return m.quitOrAbort()
-	case "q", "ctrl+c":
+	case "ctrl+c":
 		return m.quitOrAbort()
 	}
 	return nil
 }
 
-// keyLog handles a keystroke while a log pane is open. Enter pages down,
-// then, once the end is in view, moves on to the next step's log.
-func (m *model) keyLog(s string) tea.Cmd {
+// keyLog handles a keystroke while a log pane is open. q and esc close the
+// pane and return to the tree. Enter pages down, then advances to the next
+// step once the bottom is in view.
+func (m *model) keyLog(msg tea.KeyMsg) tea.Cmd {
 	p := m.logView
-	switch s {
-	case "esc", "left", "h":
+	switch msg.String() {
+	case "esc", "q":
 		m.logView = nil
-	case "up", "k":
-		p.offset = max(p.offset-1, 0)
-	case "down", "j":
-		p.offset = min(p.offset+1, m.maxLogOffset())
-	case "pgup", "b":
-		p.offset = max(p.offset-m.logBody(), 0)
-	case "pgdown", " ":
-		p.offset = min(p.offset+m.logBody(), m.maxLogOffset())
+		return nil
+	case "ctrl+c":
+		return m.quitOrAbort()
 	case "g", "home":
-		p.offset = 0
+		p.vp.GotoTop()
+		return nil
 	case "G", "end":
-		p.offset = m.maxLogOffset()
+		p.vp.GotoBottom()
+		return nil
 	case "enter":
-		if p.offset < m.maxLogOffset() {
-			p.offset = min(p.offset+m.logBody(), m.maxLogOffset())
+		if !p.vp.AtBottom() {
+			p.vp.PageDown()
 			return nil
 		}
 		paths := m.navPaths()
@@ -478,10 +486,11 @@ func (m *model) keyLog(s string) tea.Cmd {
 			m.cursor = paths[i+1]
 			m.openLog(m.cursor)
 		}
-	case "q", "ctrl+c":
-		return m.quitOrAbort()
+		return nil
 	}
-	return nil
+	var cmd tea.Cmd
+	p.vp, cmd = p.vp.Update(msg)
+	return cmd
 }
 
 func (m *model) quitOrAbort() tea.Cmd {
@@ -495,27 +504,25 @@ func (m *model) quitOrAbort() tea.Cmd {
 	return nil
 }
 
-// navPaths is every row's path in the order the browse view draws them:
-// the sequence the cursor steps along.
+// navPaths is every row's path in the order the tree draws them: the sequence
+// the cursor steps along.
 func (m *model) navPaths() []string {
 	items := flattenAll(buildForest(m.rows))
 	paths := make([]string, 0, len(items))
 	for _, it := range items {
-		if !it.isSummary && it.node != nil {
+		if it.node != nil {
 			paths = append(paths, it.node.row.path)
 		}
 	}
 	return paths
 }
 
-// moveCursor steps the selection by d rows, entering browse mode and
-// clamping at the ends.
+// moveCursor steps the selection by d rows, clamping at the ends.
 func (m *model) moveCursor(d int) {
 	paths := m.navPaths()
 	if len(paths) == 0 {
 		return
 	}
-	m.browsing = true
 	i := indexOf(paths, m.cursor)
 	switch {
 	case i < 0 && d < 0:
@@ -528,15 +535,20 @@ func (m *model) moveCursor(d int) {
 	m.cursor = paths[i]
 }
 
-// openLog reads path's lines out of the run's text log into a pane,
+// openLog reads path's lines out of the run's text log into a viewport pane,
 // positioned at the top.
 func (m *model) openLog(path string) {
 	r := m.row(path)
 	if r == nil {
 		return
 	}
-	p := &logPane{path: path, name: r.name, file: m.logFile}
+	vp := viewport.New(m.width, max(m.height-4, 1))
+	vp.SetHorizontalStep(4)
+	p := &logPane{path: path, name: r.name, file: m.logFile, vp: vp}
 	p.reload()
+	if m.height <= 0 {
+		p.vp.Height = max(len(p.lines), 1)
+	}
 	m.logView = p
 }
 
@@ -544,18 +556,12 @@ func (m *model) openLog(path string) {
 // and the footer.
 func (m *model) logBody() int {
 	if m.height <= 0 {
-		return len(m.logView.lines)
+		if m.logView != nil {
+			return max(len(m.logView.lines), 1)
+		}
+		return 1
 	}
 	return max(m.height-4, 1)
-}
-
-// maxLogOffset is the furthest the log pane can scroll: the offset that
-// puts the last line at the bottom of the body.
-func (m *model) maxLogOffset() int {
-	if m.logView == nil {
-		return 0
-	}
-	return max(len(m.logView.lines)-m.logBody(), 0)
 }
 
 func indexOf(ss []string, s string) int {
@@ -570,7 +576,7 @@ func indexOf(ss []string, s string) int {
 // indexOfItem finds the drawn row for path, or 0 if it is not on screen.
 func indexOfItem(items []renderedItem, path string) int {
 	for i, it := range items {
-		if !it.isSummary && it.node != nil && it.node.row.path == path {
+		if it.node != nil && it.node.row.path == path {
 			return i
 		}
 	}
@@ -624,10 +630,7 @@ func (m *model) View() string {
 	if m.logView != nil {
 		return m.viewLog()
 	}
-	if m.browsing {
-		return m.viewBrowse()
-	}
-	return m.viewLive()
+	return m.viewTree()
 }
 
 // header is the one line every view opens with.
@@ -650,60 +653,11 @@ func (m *model) header(suffix string) string {
 	return headerStyle.Render(head)
 }
 
-// viewLive is the run as it happens: the folding, self-scrolling tree.
-func (m *model) viewLive() string {
+// viewTree renders every call in the tree with a cursor, windowed around the
+// selected row to fit the terminal height.
+func (m *model) viewTree() string {
 	var b strings.Builder
-	b.WriteString(m.header(""))
-	b.WriteString("\n")
-
-	maxTreeRows := 0
-	if m.height > 0 {
-		overhead := 2 // header (1) + margin (1)
-		if len(m.approvals) > 0 {
-			curr := m.approvals[0].req
-			overhead += 4
-			targetWidth := m.width - 6
-			if targetWidth < 40 {
-				targetWidth = 40
-			}
-			wrappedTarget := lipgloss.NewStyle().Width(targetWidth).Render(curr.Target)
-			overhead += strings.Count(wrappedTarget, "\n") + 1
-		} else if !m.finished {
-			overhead++
-		}
-		maxTreeRows = m.height - overhead
-		if maxTreeRows < 3 {
-			maxTreeRows = 3
-		}
-	}
-
-	items := flattenTree(buildForest(m.rows), maxTreeRows)
-	nameWidth := nameWidthOf(items)
-	for _, it := range items {
-		b.WriteString(m.renderItem(it, nameWidth, m.width))
-		b.WriteString("\n")
-	}
-
-	switch {
-	case len(m.approvals) > 0:
-		m.writeApproval(&b)
-	case m.finished:
-		// keepUp is off, so this is the last frame; nothing more to say.
-	case m.keepUp:
-		b.WriteString(dimStyle.Render("↑/↓ step through · enter logs · q abort"))
-		b.WriteString("\n")
-	default:
-		b.WriteString(dimStyle.Render("press q to abort"))
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
-// viewBrowse is the hand-driven tree: every row, folding nothing, a cursor
-// the user moves, windowed to the terminal.
-func (m *model) viewBrowse() string {
-	var b strings.Builder
-	suffix := "browsing — esc to watch"
+	suffix := ""
 	if m.finished {
 		suffix = "done"
 	}
@@ -713,21 +667,34 @@ func (m *model) viewBrowse() string {
 	items := flattenAll(buildForest(m.rows))
 	nameWidth := nameWidthOf(items)
 
-	body := m.height - 3 // header, footer, one for slack
-	if body < 3 || m.height == 0 {
-		body = len(items)
-	}
 	cur := indexOfItem(items, m.cursor)
-	start := cur - body/2
-	if start > len(items)-body {
-		start = len(items) - body
-	}
-	if start < 0 {
-		start = 0
-	}
-	end := start + body
-	if end > len(items) {
-		end = len(items)
+	start, end := 0, len(items)
+	if m.height > 0 {
+		overhead := 2 // header (1) + slack (1)
+		if len(m.approvals) > 0 {
+			curr := m.approvals[0].req
+			overhead += 4
+			targetWidth := m.width - 6
+			if targetWidth < 40 {
+				targetWidth = 40
+			}
+			wrappedTarget := lipgloss.NewStyle().Width(targetWidth).Render(curr.Target)
+			overhead += strings.Count(wrappedTarget, "\n") + 1
+		} else if !m.finished || m.keepUp {
+			overhead++
+		}
+		maxBody := max(m.height-overhead, 3)
+		if len(items) > maxBody {
+			body := max(maxBody-2, 1)
+			start = cur - body/2
+			if start > len(items)-body {
+				start = len(items) - body
+			}
+			if start < 0 {
+				start = 0
+			}
+			end = min(start+body, len(items))
+		}
 	}
 
 	if start > 0 {
@@ -746,25 +713,33 @@ func (m *model) viewBrowse() string {
 		fmt.Fprintf(&b, "%s\n", dimStyle.Render(fmt.Sprintf("  ↓ %d more", len(items)-end)))
 	}
 
-	leave := "q abort"
-	if m.finished {
-		leave = "q quit"
+	switch {
+	case len(m.approvals) > 0:
+		m.writeApproval(&b)
+	case m.finished && !m.keepUp:
+		// Final frame before exiting; nothing more to prompt.
+	case m.finished:
+		b.WriteString(dimStyle.Render("↑/↓ move · enter logs · q quit"))
+		b.WriteString("\n")
+	default:
+		b.WriteString(dimStyle.Render("↑/↓ move · enter logs · ctrl+c abort"))
+		b.WriteString("\n")
 	}
-	b.WriteString(dimStyle.Render("↑/↓ move · enter logs · " + leave))
-	b.WriteString("\n")
 	return b.String()
 }
 
-// viewLog is one call's lines from the run's text log, scrolled by hand.
+// viewLog renders one call's lines from the run's text log inside a viewport.
 func (m *model) viewLog() string {
 	p := m.logView
 	var b strings.Builder
 
-	pos := "end"
-	if max := m.maxLogOffset(); max > 0 {
-		pos = fmt.Sprintf("%d%%", 100*min(p.offset, max)/max)
-	} else if len(p.lines) == 0 {
-		pos = "—"
+	pos := "—"
+	if len(p.lines) > 0 {
+		if len(p.lines) <= p.vp.Height {
+			pos = "all"
+		} else {
+			pos = fmt.Sprintf("%d%%", int(math.Round(p.vp.ScrollPercent()*100)))
+		}
 	}
 	b.WriteString(headerStyle.Render("◂ " + p.name))
 	b.WriteString(dimStyle.Render(fmt.Sprintf("   %d lines · %s", len(p.lines), pos)))
@@ -786,20 +761,11 @@ func (m *model) viewLog() string {
 		b.WriteString(dimStyle.Render("no log lines yet"))
 		b.WriteString("\n")
 	default:
-		if p.offset > m.maxLogOffset() {
-			p.offset = m.maxLogOffset()
-		}
-		end := p.offset + m.logBody()
-		if end > len(p.lines) {
-			end = len(p.lines)
-		}
-		for _, ln := range p.lines[p.offset:end] {
-			b.WriteString(truncateVisible(ln, m.width))
-			b.WriteString("\n")
-		}
+		b.WriteString(p.vp.View())
+		b.WriteString("\n")
 	}
 
-	b.WriteString(dimStyle.Render("↑/↓ scroll · enter more, then next step · esc back · q quit"))
+	b.WriteString(truncateVisible(dimStyle.Render("↑/↓ scroll · u/d ½pg · pgup/dn · g/G top/bottom · ←/→ pan · q/esc back"), m.width))
 	b.WriteString("\n")
 	return b.String()
 }
@@ -843,12 +809,8 @@ func (m *model) writeApproval(b *strings.Builder) {
 	)
 }
 
-// renderItem formats one tree line, the same row shape the live and browse
-// views both draw, clipped to width.
+// renderItem formats one tree line, clipped to width.
 func (m *model) renderItem(it renderedItem, nameWidth, width int) string {
-	if it.isSummary {
-		return truncateVisible(dimStyle.Render(it.summary), width)
-	}
 	if it.node == nil { // a line that only joins lanes
 		return truncateVisible(dimStyle.Render(it.prefix), width)
 	}
@@ -888,7 +850,7 @@ func dimOrEmpty(s string) string {
 func nameWidthOf(items []renderedItem) int {
 	nameWidth := 4
 	for _, it := range items {
-		if !it.isSummary && it.node != nil {
+		if it.node != nil {
 			nameWidth = max(nameWidth, itemNameWidth(it))
 		}
 	}

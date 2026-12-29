@@ -7,26 +7,20 @@ import (
 	"github.com/m-d-brown/cascade/history"
 )
 
-func TestFlattenAllFoldsNothing(t *testing.T) {
+func TestFlattenAllDrawsEveryRow(t *testing.T) {
 	rows := []row{
 		{path: "r", name: "r", status: history.Succeeded},
 		{path: "r/a", name: "a", parent: "r", status: history.Succeeded},
-		{path: "r/b", name: "b", parent: "r", status: history.Succeeded},
+		{path: "r/b", name: "b", parent: "r", status: history.Running},
 	}
-	roots := buildForest(rows)
-
-	// flattenTree collapses a subtree with nothing running in it.
-	if got := len(flattenTree(roots, 0)); got == 3 {
-		t.Fatalf("flattenTree drew all %d rows; expected it to fold the idle subtree", got)
-	}
-
-	items := flattenAll(roots)
+	items := flattenAll(buildForest(rows))
 	if len(items) != 3 {
 		t.Fatalf("flattenAll drew %d rows, want 3", len(items))
 	}
-	for _, it := range items {
-		if it.isSummary {
-			t.Fatalf("flattenAll produced a summary line: %+v", it)
+	want := []string{"r", "r/a", "r/b"}
+	for i, path := range want {
+		if items[i].node == nil || items[i].node.row.path != path {
+			t.Fatalf("item %d = %+v, want %q", i, items[i], path)
 		}
 	}
 }
@@ -115,42 +109,5 @@ func TestDrawForestKeepsTreeConnectorsWithoutAfter(t *testing.T) {
 `
 	if got := drawn(flattenAll(buildForest(rows))); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestFlattenTreeFoldsAFinishedSubtreeWhenSpaceIsTight(t *testing.T) {
-	rows := []row{
-		{path: "release", name: "release", parent: "", status: history.Running},
-		{path: "release/a", name: "a", parent: "release", status: history.Succeeded},
-		{path: "release/a/1", name: "1", parent: "release/a", status: history.Succeeded},
-		{path: "release/a/2", name: "2", parent: "release/a", status: history.Succeeded},
-		{path: "release/b", name: "b", parent: "release", status: history.Running},
-	}
-	items := flattenTree(buildForest(rows), 3)
-	if len(items) > 3 {
-		t.Fatalf("got %d items, want <= 3: %+v", len(items), items)
-	}
-	// "release" and "release/b" (still running) must survive; "release/a"
-	// and its children may be folded into one summary line.
-	var sawB bool
-	for _, it := range items {
-		if !it.isSummary && it.node.row.path == "release/b" {
-			sawB = true
-		}
-	}
-	if !sawB {
-		t.Fatalf("the running row release/b was dropped: %+v", items)
-	}
-}
-
-func TestFlattenTreeShowsEverythingWhenThereIsRoom(t *testing.T) {
-	rows := []row{
-		{path: "release", name: "release", parent: "", status: history.Running},
-		{path: "release/a", name: "a", parent: "release", status: history.Succeeded},
-		{path: "release/b", name: "b", parent: "release", status: history.Running},
-	}
-	items := flattenTree(buildForest(rows), 0) // no limit
-	if len(items) != 3 {
-		t.Fatalf("got %d items, want 3: %+v", len(items), items)
 	}
 }
